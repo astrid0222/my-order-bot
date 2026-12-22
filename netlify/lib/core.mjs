@@ -9,6 +9,7 @@ const put = (k, v) => store().setJSON(k, v);
 const del = (k) => store().delete(k).catch(() => {});
 const now = () => Date.now();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const clip = (s, n) => Array.from(String(s)).slice(0, n).join("");
 const rid = () => crypto.randomBytes(3).toString("hex");
 const OWNERS = () => String(process.env.OWNER_CHAT_ID || "").split(/[\s,]+/).filter((x) => /^\d+$/.test(x));
 const phTime = (t = now()) => new Date(t + 8 * 36e5).toISOString();
@@ -56,7 +57,7 @@ const notifyTo = async (perm, to, fn) => {
 const eff = (p) => (CFG.mode === "admin" && p.aprice && p.aprice >= p.price ? p.aprice : p.price);
 const payTo = () => (CFG.mode === "admin" ? "seller" : "owner");
 const tmList = () => (CFG.mode === "admin" ? CFG.stm : CFG.tm);
-const callT = (m, p) => fetch("https://api.telegram.org/bot" + process.env.TELEGRAM_BOT_TOKEN + "/" + m, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(p) }).then((r) => r.json()).catch(() => ({ ok: false }));
+const callT = (m, p) => fetch("https://api.telegram.org/bot" + process.env.TELEGRAM_BOT_TOKEN + "/" + m, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(p, (k, v) => (typeof v === "string" && v.toWellFormed ? v.toWellFormed() : v)) }).then((r) => r.json()).catch(() => ({ ok: false }));
 const fixKb = (rows, plain) => rows.map((row) => row.map(({ alt, ...x }) => {
   if (plain && x.icon_custom_emoji_id) { delete x.icon_custom_emoji_id; if (alt) x.text = alt + " " + x.text; }
   return x;
@@ -174,7 +175,9 @@ async function edit(q, text, kb) {
   const m = q.message;
   const o = text && typeof text === "object" ? text : { text, ent: [] };
   const r = await T("editMessageText", { chat_id: m.chat.id, message_id: m.message_id, text: String(o.text).slice(0, 4096), ...(o.ent && o.ent.length ? { entities: o.ent } : {}), ...rm(kb) });
-  if (!r.ok && !String(r.description || "").includes("not modified")) return send(m.chat.id, o, kb);
+  if (r.ok || String(r.description || "").includes("not modified")) return;
+  const s = await send(m.chat.id, o, kb);
+  if (!s.ok && isOwner(m.chat.id)) await T("sendMessage", { chat_id: m.chat.id, text: "⚠️ Telegram refused this screen: " + (s.description || "unknown error") });
 }
 const scr = (ctx, text, kb) => (ctx.q ? edit(ctx.q, text, kb) : send(ctx.chat, text, kb));
 const clearKb = (q) => q && q.message ? T("editMessageReplyMarkup", { chat_id: q.message.chat.id, message_id: q.message.message_id, reply_markup: { inline_keyboard: [] } }) : null;
@@ -286,7 +289,7 @@ const feeFor = (u, sub) => (u.warn >= 1 ? Math.max(Math.round((sub * CFG.pct) / 
 async function showCart(ctx, u) {
   const ls = await cartLines(u.cart);
   if (!ls.length) return scr(ctx, M("cart_empty"), [[B("m_shop", "sh")], [B("menu", "mn")]]);
-  const rows = ls.map((l) => [B("minus", "c-:" + l.p.id), B("cart_item", "nop", { product: l.p.name.slice(0, 22), qty: l.q }), B("plus", "c+:" + l.p.id)]);
+  const rows = ls.map((l) => [B("minus", "c-:" + l.p.id), B("cart_item", "nop", { product: clip(l.p.name, 22), qty: l.q }), B("plus", "c+:" + l.p.id)]);
   rows.push([B("checkout", "co"), B("clear", "cc")], [B("keep", "sh")]);
   return scr(ctx, M("cart_view", { subtotal: fmt(subtotal(ls)) }), rows);
 }
@@ -472,6 +475,7 @@ async function sendHistory(ctx, u) {
   return sendPng(ctx.chat, tablePng(histTable({ title: CFG.name, sub: who(u) + " | Wallet " + fmt(u.bal) + " | " + os.length + " orders", orders: os, user: false, note: "Your latest orders." })), M("history_caption"));
 }
 const showHelp = (ctx) => sendC(ctx.chat, personalize(CFG.help || { t: "text", text: "Browse the shop, add items to your cart, and pay with your wallet or manually.\nAfter delivery you'll get a receipt and can send a vouch.\n\nNeed help? Contact the seller.", ent: [] }, ctx.u), BACK());
+
 async function submitVouch(ctx, m, n) {
   const u = ctx.u, c = extract(m), o = await get("o:" + n);
   if (!c || !o || o.uid !== u.id) { u.st = null; return send(ctx.chat, M("vouch_missing")); }
@@ -834,7 +838,7 @@ async function showSellerSetup(ctx) {
 }
 async function showSellerPrices(ctx) {
   const ps = await allProds();
-  const rows = ps.map((p) => [b(p.name.slice(0, 24) + " — " + fmt(eff(p)) + " (min " + fmt(p.price) + ")", "qpp:" + p.id)]);
+  const rows = ps.map((p) => [b(clip(p.name, 24) + " — " + fmt(eff(p)) + " (min " + fmt(p.price) + ")", "qpp:" + p.id)]);
   rows.push([b("⬅ Panel", "x")]);
   return scr(ctx, "💲 Set prices\n\nCustomers see these prices while Admin mode is ON. Each price must be at least the minimum shown.", rows);
 }
@@ -1016,7 +1020,7 @@ async function onInput(ctx, m) {
         case "cat": {
       if (!can(u.id, "products") || !text) return;
       const cs = await get("cats", []);
-      if (st.id) { const c = cs.find((x) => x.id === st.id); if (c) c.name = text.slice(0, 40); } else cs.push({ id: rid(), name: text.slice(0, 40) });
+      if (st.id) { const c = cs.find((x) => x.id === st.id); if (c) c.name = clip(text, 40); } else cs.push({ id: rid(), name: clip(text, 40) });
       await put("cats", cs); u.st = null; return showCatalog(ctx);
     }
     case "tk": {
@@ -1024,7 +1028,7 @@ async function onInput(ctx, m) {
           if (!p.no || p.no.toUpperCase() !== st.id) errs.push(M("tk_e_no", { value: st.id }));
           if (p.un.toLowerCase() !== (u.un || "none").toLowerCase()) errs.push(M("tk_e_user", { value: u.un || "none" }));
           if (p.id !== u.id) errs.push(M("tk_e_id", { value: u.id }));
-                if (p.reason.length < 10) errs.push(M("tk_e_reason"));
+          if (p.reason.length < 10) errs.push(M("tk_e_reason"));
           if (errs.length) {
             const joined = errs.reduce((a, x) => { const gap = a.text ? ", " : ""; a.ent.push(...shift(x.ent, a.text.length + gap.length)); a.text += gap + x.text; return a; }, { text: "", ent: [] });
             return send(chat, M("tk_bad", { problems: joined }), [[B("cancel", "cx")]]);
@@ -1060,7 +1064,7 @@ async function onInput(ctx, m) {
     case "pe": {
       if (!can(u.id, "products")) return;
       const p = await prod(st.pid); if (!p) return done("Product not found.");
-      if (st.f === "name") { if (!text) return; p.name = text.slice(0, 60); }
+      if (st.f === "name") { if (!text) return; p.name = clip(text, 60); }
       else if (st.f === "desc") { if (!text) return; p.desc = text.slice(0, 900); p.descE = (m.entities || []).filter((e) => e.offset + e.length <= p.desc.length); }
       else if (st.f === "aprice") { if (!isOwner(u.id)) return; const a = toC(text); if (!a || a < p.price) return send(chat, "Send a price that is at least the base price (" + fmt(p.price) + ")."); p.aprice = a; }
           else if (st.f === "price") { const a = toC(text); if (!a) return send(chat, "Send a price, for example 55."); p.price = a; }
@@ -1082,7 +1086,7 @@ async function onInput(ctx, m) {
 }
 async function wizard(ctx, m) {
   const u = ctx.u, st = u.st, d = st.d, chat = ctx.chat, text = (m.text || "").trim();
-  if (st.s === "name") { if (!text) return; d.name = text.slice(0, 60); st.s = "desc"; return send(chat, "Send the description (Premium emoji are fine), or skip.", [[b("⏭ Skip", "sk")], [b("❌ Cancel", "cx")]]); }
+  if (st.s === "name") { if (!text) return; d.name = clip(text, 60); st.s = "desc"; return send(chat, "Send the description (Premium emoji are fine), or skip.", [[b("⏭ Skip", "sk")], [b("❌ Cancel", "cx")]]); }
   if (st.s === "desc") { if (!text) return; d.desc = text.slice(0, 900); d.descE = (m.entities || []).filter((e) => e.offset + e.length <= d.desc.length); st.s = "price"; return send(chat, "Send the price, for example 55.", [[b("❌ Cancel", "cx")]]); }
   if (st.s === "price") {
     const a = toC(text); if (!a) return send(chat, "Send a price, for example 55.");
@@ -1206,7 +1210,7 @@ async function route(ctx, q, u) {
     }
     case "xs": if (need(ctx, "stock")) return ask(ctx, "📦 Send the items to add, one per line. You can send several messages, then tap Done.", { a: "stk", pid: a }); return;
     case "xz": if (need(ctx, "stock")) return scr(ctx, "Remove ALL stock from this product?", [[b("🧹 Yes, clear", "xzy:" + a), b("Cancel", "xa:" + a)]]); return;
-          case "xzy": { if (!need(ctx, "stock")) return; const p = await prod(a); if (p) { p.stock = []; await put("p:" + a, p); } return showProdAdmin(ctx, a); }
+    case "xzy": { if (!need(ctx, "stock")) return; const p = await prod(a); if (p) { p.stock = []; await put("p:" + a, p); } return showProdAdmin(ctx, a); }
     case "xh": { if (!need(ctx, "products")) return; const p = await prod(a); if (p) { p.hidden = !p.hidden; await put("p:" + a, p); } return showProdAdmin(ctx, a); }
     case "xq": if (need(ctx, "products")) return scr(ctx, "Delete this product?", [[b("🗑 Yes, delete", "xqy:" + a), b("Cancel", "xa:" + a)]]); return;
     case "xqy": {
@@ -1353,7 +1357,7 @@ async function route(ctx, q, u) {
         case "xf": return showSellerFunds(ctx);
         case "sv": return showSellerSetup(ctx);
         case "ssg": return send(chat, "🎫 Support group\n\nCurrent: " + (CFG.sg || "not set") + "\n\n1. Create a normal group and add your bot.\n2. Make the bot an admin (or turn off its privacy mode in @BotFather) so it can read replies.\n3. Send /setsupport inside that group.\n\nAdmins who may answer tickets need the Tickets permission.", [[b("⬅ Settings", "s")]]);
-              case "sl": {
+        case "sl": {
           const ad = CFG.admins[a]; if (!ad) return;
           if (isSeller(a)) { CFG.seller = ""; CFG.mode = "owner"; }
           else { CFG.seller = a; for (const p of ["orders", "topups"]) if (!ad.perms.includes(p)) ad.perms.push(p); }
