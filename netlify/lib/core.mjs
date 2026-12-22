@@ -1470,4 +1470,65 @@ export async function handleUpdate(upd, origin) {
       try { await route(ctx, q, u); }
       finally { await T("answerCallbackQuery", { callback_query_id: q.id, ...(ctx.toast ? { text: ctx.toast } : {}) }); }
     } else await onMsg(m, u);
-  } catch (e) { console.error(e
+  } catch (e) { console.error(e); }
+  await flush();
+}
+async function onMsg(m, u) {
+  const chat = m.chat.id, ctx = { chat, u };
+  const text = (m.text || "").trim();
+  const isCmd = text.startsWith("/");
+  const cmd = isCmd ? text.split(/\s+/)[0].split("@")[0].toLowerCase() : "";
+  const args = text.split(/\s+/).slice(1);
+  if (cmd === "/id") return send(chat, "Your chat ID: " + u.id);
+  if (u.banned && !isOwner(u.id)) return send(chat, M("banned"));
+  if (isCmd) { u.st = null; return onCmd(ctx, cmd, args); }
+  if (u.st) return onInput(ctx, m);
+  if (u.tk) {
+    const t = await get("tk:" + u.tk);
+    if (t && t.status === "open") return relayToGroup(ctx, m, t);
+    u.tk = null;
+  }
+  if (u.vq && u.vq.length && extract(m)) return submitVouch(ctx, m, u.vq[0]);
+  return send(chat, M("use_menu"));
+}
+
+export async function runBroadcast(id) {
+  await loadCfg(); ACT = null;
+  const j = await get("job:" + id); if (!j) return;
+  let ok = 0, fail = 0;
+  for (const uid of j.ids) {
+    let r = await sendC(uid, j.c);
+    if (!r.ok && r.error_code === 429) { await sleep(((r.parameters && r.parameters.retry_after) || 2) * 1000); r = await sendC(uid, j.c); }
+    r && r.ok ? ok++ : fail++;
+    await sleep(60);
+  }
+  await del("job:" + id);
+  await send(j.by, "📣 Announcement finished. Delivered: " + ok + " • Failed or blocked: " + fail);
+}
+
+export async function cronTick() {
+  await loadCfg(); ACT = null;
+  const vq = await get("vouchq", []);
+  for (const n of vq) {
+    const o = await get("o:" + n);
+    if (!o || o.status !== "delivered" || !o.vouch || o.vouch.state === "posted") { await dropFrom("vouchq", n); continue; }
+    if (o.remind || o.vouch.state === "pending" || now() - o.done < 24 * 36e5) continue;
+    o.remind = true; await put("o:" + n, o);
+    await send(o.uid, M("vouch_remind", { order: n }, await getU(o.uid)), [[B("send_vouch", "vc:" + n)]]);
+    await notify("users", (id) => send(id, "⏰ No vouch yet from " + o.who + " for order #" + n + " (24h+). Warn them?", [[b("⚠️ Warn user", "wn:" + o.uid + ":" + n), b("Skip", "ws:" + n)]]));
+  }
+  for (const id of await get("tkopen", [])) {
+    const t = await get("tk:" + id);
+    if (!t || t.status !== "open") { await dropFrom("tkopen", id); continue; }
+    if (now() - t.last >= 36e5) await markSolved(t, "auto");
+  }
+}
+export async function setupBot(origin) {
+  await loadCfg();
+  const secret_token = process.env.WEBHOOK_SECRET || undefined;
+  const r = await T("setWebhook", { url: origin + "/api/tg", secret_token, allowed_updates: ["message", "callback_query"] });
+  await T("setMyCommands", { commands: BASE_CMDS.map(([command, description]) => ({ command, description })) });
+  for (const id of OWNERS()) await setCmds(id, [["owner", "Owner panel"], ["settings", "Settings"], ["pending", "Pending orders"], ["sales", "Sales"], ["announce", "Send an announcement"], ["warnings", "Users with warnings"], ["history", "Order history"], ["void", "Void an order"], ["users", "Users list"], ["tickets", "Open tickets"]]);
+  for (const id of Object.keys(CFG.admins)) await setCmds(id, [["admin", "Admin panel"]]);
+  return r;
+}
