@@ -64,6 +64,7 @@ export const MSG = {
   item_instant: ["orders", "Delivery: instant item title", "📦 {product}"],
   manual_wait: ["orders", "Delivery: manual, please wait", "⏳ Some items in this order are delivered by the seller. You'll get a message once they're ready."],
   manual_done: ["orders", "Manual items delivered", "✅ Your manual items for order #{order} have been delivered."],
+  receipt_subtitle: ["orders", "Subtitle on receipt and history images", "Premium Account"],
   receipt_caption: ["orders", "Receipt caption", "🧾 Receipt for order #{order}"],
   vouch_thanks: ["orders", "Ask for vouch after delivery", "🙏 Thank you! Please send your vouch (text or photo) so we can post it. It only takes a moment."],
   rejected: ["orders", "Order rejected", "❌ Order #{order} was rejected because the payment couldn't be verified. Please contact the seller."],
