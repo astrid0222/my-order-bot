@@ -374,7 +374,7 @@ async function fulfill(o, u) {
   await finish(o, u);
 }
 const receiptData = (o, u) => ({
-  shop: CFG.name, no: o.n, date: phStamp(o.done || o.ts), cust: who(u),
+  shop: CFG.name, tag: M("receipt_subtitle", {}, u).text, no: o.n, date: phStamp(o.done || o.ts), cust: who(u),
   lines: o.items.map((i) => ({ name: i.name, qty: i.qty, amt: fmt(i.price * i.qty) })),
   sub: fmt(o.sub), fee: o.fee ? fmt(o.fee) : "", total: fmt(o.total), method: o.method, status: "DELIVERED",
 });
@@ -724,11 +724,11 @@ function histTable({ title, sub, orders, user, note, totals }) {
   const qty = (o) => o.items.reduce((a, i) => a + i.qty, 0);
   const row = (o) => [phStamp(o.ts).slice(5), "#" + o.n, ...(user ? [o.who] : []), o.items[0].name + (o.items.length > 1 ? " +" + (o.items.length - 1) : ""), String(qty(o)), fmt(o.total), cap1(o.status)];
   const cols = user
-    ? [{ h: "Date", w: 11 }, { h: "Order", w: 5 }, { h: "Username", w: 14 }, { h: "Item", w: 16 }, { h: "Qty", w: 3, r: 1 }, { h: "Total", w: 9, r: 1 }, { h: "Status", w: 9 }]
+    ? [{ h: "Date", w: 11 }, { h: "Order", w: 5 }, { h: "Username", w: 18 }, { h: "Item", w: 20 }, { h: "Qty", w: 3, r: 1 }, { h: "Total", w: 9, r: 1 }, { h: "Status", w: 9 }]
     : [{ h: "Date", w: 11 }, { h: "Order", w: 5 }, { h: "Item", w: 20 }, { h: "Qty", w: 3, r: 1 }, { h: "Total", w: 9, r: 1 }, { h: "Status", w: 9 }];
   const sums = [String(del.reduce((a, o) => a + qty(o), 0)), fmt(del.reduce((a, o) => a + o.total, 0)), del.length + " done"];
   const foot = totals === null ? null : user ? ["TOTAL", "", "", "", ...sums] : ["TOTAL", "", "", ...sums];
-  return { title, sub, cols, rows: orders.map(row), foot, note };
+  return { title, tag: M("receipt_subtitle", {}, null).text, sub, cols, rows: orders.map(row), foot, note };
 }
 async function loadOrders(limit = 300) {
   const ns = [];
