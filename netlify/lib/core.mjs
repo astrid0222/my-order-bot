@@ -398,6 +398,74 @@ async function addNumber(u, raw) {
   if (lvl > u.warn) { u.warn = lvl; if (lvl >= 3) u.banned = true; }
   return !(u.banned || u.warn >= 3);
 }
+// ---- auto-accept: receipt checks (none of these prove the money arrived) ----
+const normRef = (t) => String(t).replace(/[\s-]/g, "").toUpperCase();
+const goodRef = (r) => /^[A-Z0-9]{8,20}$/.test(r) && r.replace(/\D/g, "").length >= 6;
+async function loadShot(fileId) {
+  try {
+    const f = await T("getFile", { file_id: fileId });
+    if (!f.ok || !f.result.file_path) return null;
+    const r = await fetch("https://api.telegram.org/file/bot" + process.env.TELEGRAM_BOT_TOKEN + "/" + f.result.file_path, { signal: AbortSignal.timeout(5000) });
+    return r.ok ? Buffer.from(await r.arrayBuffer()) : null;
+  } catch (e) { return null; }
+}
+const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+function readProblems(text, ref, total) {
+  const bad = [];
+  if (!normRef(text).includes(ref)) bad.push("reference number not found on the image");
+  const amounts = (text.match(/\d{1,3}(?:,\d{3})+\.\d{2}|\d+\.\d{2}/g) || []).map((x) => Math.round(Number(x.replace(/,/g, "")) * 100));
+  if (!amounts.includes(total)) bad.push("amount " + fmt(total) + " not found on the image");
+  const days = [...text.matchAll(/\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s*(\d{1,2})\s*,?\s*(20\d\d)/gi)]
+    .map((d) => Date.UTC(+d[3], MONTHS.indexOf(d[1].toLowerCase()), +d[2]));
+  const today = Date.parse(phDay(now()));
+  if (days.length && !days.some((d) => Math.abs(today - d) <= 864e5)) bad.push("date on the image is not recent");
+  return bad;
+}
+async function scanShot(buf, ref, total) {
+  try {
+    const body = new URLSearchParams({ base64Image: "data:image/jpeg;base64," + buf.toString("base64"), OCREngine: "2", scale: "true" });
+    const r = await fetch("https://api.ocr.space/parse/image", { method: "POST", headers: { apikey: process.env.OCR_API_KEY }, body, signal: AbortSignal.timeout(7000) });
+    const j = await r.json();
+    const text = (j.ParsedResults || []).map((x) => x.ParsedText || "").join("\n");
+    if (j.IsErroredOnProcessing || !text.trim()) return ["the scanner could not read the image"];
+    return readProblems(text, ref, total);
+  } catch (e) { return ["the scanner did not respond"]; }
+}
+const markUsed = async (ref, hash, by) => { await put("ref:" + ref, by); if (hash) await put("img:" + hash, by); };
+async function autoAlert(o) {
+  const head = o.flags.length ? "🚨 POSSIBLE FAKE, but already delivered\n• " + o.flags.join("\n• ") : "⚡ Auto-accepted" + (process.env.OCR_API_KEY ? " (reference and amount matched the image)" : " (scanner OFF, image not read)");
+  const cap = head + "\n\nCheck your payment history.\n\n" + orderText(o);
+  await notifyTo("orders", o.to, (id) => T("sendPhoto", { chat_id: id, photo: o.photo, caption: clip(cap, 1024), ...rm([[b("🚫 Fake: ban buyer", "fk:" + o.n)]]) }));
+}
+// Returns after either delivering the order or handing it to the seller for manual checking.
+async function takeOrder(ctx, u, st, ref) {
+  const co = u.co; if (!co) return send(ctx.chat, M("expired"), BACK());
+  const key = normRef(ref), shot = await loadShot(st.scan || st.photo);
+  const hash = shot ? crypto.createHash("sha256").update(shot).digest("hex") : "";
+  const reused = (await get("ref:" + key)) || (hash && (await get("img:" + hash)));
+  const o = await newOrder(u, co, "GCash / manual");
+  Object.assign(o, { photo: st.photo, payer: st.num, ref });
+  await put("o:" + o.n, o);
+  await markUsed(key, hash, "order " + o.n);
+  if (co.cart) u.cart = {};
+  u.co = null;
+  let why = "";
+  if (CFG.auto) {
+    // Suspicious receipts are still delivered; the seller is warned and decides whether to ban.
+    const flags = [];
+    if (reused) flags.push("this receipt was already used (" + reused + ")");
+    if (!goodRef(key)) flags.push("the reference number looks wrong");
+    if (!shot) flags.push("the screenshot could not be downloaded");
+    else if (process.env.OCR_API_KEY) flags.push(...(await scanShot(shot, key, o.total)));
+    const r = await reserve(o);
+    if (r.ok) { o.auto = true; o.flags = flags; await put("o:" + o.n, o); await autoAlert(o); return fulfill(o, u); }
+    why = "⚠️ Not delivered: " + r.msg + (flags.length ? " Also check: " + flags.join("; ") + "." : "") + " Add stock, then tap Confirm.";
+  }
+  const pend = await get("opend", []); pend.push(o.n); await put("opend", pend);
+  await alertOrder(o);
+  if (why) await notifyTo("orders", o.to, (id) => send(id, "Order #" + o.n + "\n" + why));
+  return send(ctx.chat, M("order_received", { order: o.n }), BACK());
+}
 async function proofStep(ctx, m) {
   const u = ctx.u, st = u.st, text = (m.text || "").trim();
   const no = () => [[B("cancel", "cx")]];
@@ -408,23 +476,15 @@ async function proofStep(ctx, m) {
   }
   if (st.s === "ph") {
     if (!m.photo) return send(ctx.chat, M("need_photo"), no());
-    st.photo = m.photo[m.photo.length - 1].file_id; st.s = "ref";
+    st.photo = m.photo[m.photo.length - 1].file_id; st.scan = (m.photo.filter((p) => (p.file_size || 0) <= 1e6).pop() || m.photo[0]).file_id; st.s = "ref";
     return send(ctx.chat, M("ask_ref"), no());
   }
   if (st.s === "ref") {
     if (!text) return send(ctx.chat, M("need_ref"), no());
-    const ref = text.slice(0, 60); u.st = null;
-    if (st.k === "order") {
-      const co = u.co; if (!co) return send(ctx.chat, M("expired"), BACK());
-      const o = await newOrder(u, co, "GCash / manual");
-      Object.assign(o, { photo: st.photo, payer: st.num, ref });
-      await put("o:" + o.n, o);
-      if (co.cart) u.cart = {};
-      u.co = null;
-      const pend = await get("opend", []); pend.push(o.n); await put("opend", pend);
-      await alertOrder(o);
-      return send(ctx.chat, M("order_received", { order: o.n }), BACK());
-    }
+    const ref = text.slice(0, 60);
+    u.st = null;
+    if (st.k === "order") return takeOrder(ctx, u, st, ref);
+    await markUsed(normRef(ref), "", "top-up");
     const id = rid();
     const tp = { id, uid: u.id, who: who(u), amt: st.amt, m: st.m, payer: st.num, ref, photo: st.photo, status: "pending", ts: now(), to: payTo() };
     await put("tp:" + id, tp);
@@ -513,6 +573,7 @@ const userInfo = (u) => who(u) + " (id " + u.id + ")\nJoined: " + phDay(u.joined
 async function showAdmin(ctx) {
   const id = ctx.u.id, rows = [], own = isOwner(id);
   if (own) rows.push([b("✏️ Edit texts & buttons", "ed")]);
+  if (own) rows.push([b("⚡ Auto-accept: " + (CFG.auto ? "ON" : "OFF") + " (tap to switch)", "xauto")]);
   if (own) rows.push([b("🔁 Mode: " + (CFG.mode === "admin" ? "🧑‍💼 Admin" : "👑 Owner") + " (tap to switch)", "xm")]);
   if (can(id, "products")) rows.push([b("📦 Catalog", "xc")]);
   if (can(id, "orders")) rows.push([b("📥 Pending orders", "xo")]);
@@ -525,7 +586,7 @@ async function showAdmin(ctx) {
     if (CFG.mode === "admin") rows.push([b("💲 Set prices", "qp")]);
     rows.push([b("💳 My payment details", "qd"), b("🏦 My top-up methods", "qm")]);
   }
-  return scr(ctx, own ? "🛠 Owner panel\nMode: " + (CFG.mode === "admin" ? "Admin (customers see the seller's prices and payment details)" : "Owner") : "🛠 Admin panel" + (isSeller(id) ? "\nAdmin mode is " + (CFG.mode === "admin" ? "ON" : "OFF") : ""), rows);
+  return scr(ctx, own ? "🛠 Owner panel\nMode: " + (CFG.mode === "admin" ? "Admin (customers see the seller's prices and payment details)" : "Owner") + (CFG.auto ? "\n⚡ Auto-accept is ON: orders are delivered without your approval. Scanner: " + (process.env.OCR_API_KEY ? "ON" : "OFF (add OCR_API_KEY)") : "") : "🛠 Admin panel" + (isSeller(id) ? "\nAdmin mode is " + (CFG.mode === "admin" ? "ON" : "OFF") : ""), rows);
 }
 async function showCatalog(ctx) {
   const cs = await get("cats", []), ps = await allProds();
@@ -1248,7 +1309,22 @@ async function route(ctx, q, u) {
         case "qme": if (sellerTools(u.id)) return ask(ctx, "Send the payment details for " + ((CFG.stm.find((x) => x.id === a) || {}).name || "this method") + " (account name, number, or a QR photo).", { a: "sset", k: "tm:" + a }); ctx.toast = "Not allowed"; return;
         case "qma": if (sellerTools(u.id)) return ask(ctx, "Send the name of the new top-up method (for example Maya):", { a: "stmadd" }); ctx.toast = "Not allowed"; return;
         case "qmr": if (sellerTools(u.id)) { CFG.stm = CFG.stm.filter((x) => x.id !== a); await saveCfg(); return showTopupMethods(ctx, "s"); } ctx.toast = "Not allowed"; return;
-        case "oc": {
+        case "xauto": {
+      if (!isOwner(u.id)) { ctx.toast = "Owner only"; return; }
+      CFG.auto = !CFG.auto; await saveCfg(); return showAdmin(ctx);
+    }
+    case "fk": {
+      if (!need(ctx, "orders")) return;
+      const o = await get("o:" + a);
+      if (!o || !o.auto || o.fake) { await clearKb(q); ctx.toast = "Already handled"; return; }
+      if (!canHandle(u.id, "orders", o.to || "owner")) { ctx.toast = "Not allowed"; return; }
+      const cu = await getU(o.uid);
+      if (isAdmin(cu.id)) { ctx.toast = "That buyer is you or an admin"; return; }
+      o.fake = true; await put("o:" + o.n, o); await clearKb(q);
+      await warnUser(cu, 3);
+      return send(chat, "🚫 " + who(cu) + " is banned (order #" + o.n + "). Change that account's password now. To undo: /unban " + cu.id);
+    }
+    case "oc": {
       if (!need(ctx, "orders")) return;
       const o = await get("o:" + a);
           if (o && !canHandle(u.id, "orders", o.to || "owner")) { ctx.toast = "Not allowed"; return; }
@@ -1394,65 +1470,4 @@ export async function handleUpdate(upd, origin) {
       try { await route(ctx, q, u); }
       finally { await T("answerCallbackQuery", { callback_query_id: q.id, ...(ctx.toast ? { text: ctx.toast } : {}) }); }
     } else await onMsg(m, u);
-  } catch (e) { console.error(e); }
-  await flush();
-}
-async function onMsg(m, u) {
-  const chat = m.chat.id, ctx = { chat, u };
-  const text = (m.text || "").trim();
-  const isCmd = text.startsWith("/");
-  const cmd = isCmd ? text.split(/\s+/)[0].split("@")[0].toLowerCase() : "";
-  const args = text.split(/\s+/).slice(1);
-  if (cmd === "/id") return send(chat, "Your chat ID: " + u.id);
-  if (u.banned && !isOwner(u.id)) return send(chat, M("banned"));
-  if (isCmd) { u.st = null; return onCmd(ctx, cmd, args); }
-  if (u.st) return onInput(ctx, m);
-  if (u.tk) {
-    const t = await get("tk:" + u.tk);
-    if (t && t.status === "open") return relayToGroup(ctx, m, t);
-    u.tk = null;
-  }
-  if (u.vq && u.vq.length && extract(m)) return submitVouch(ctx, m, u.vq[0]);
-  return send(chat, M("use_menu"));
-}
-
-export async function runBroadcast(id) {
-  await loadCfg(); ACT = null;
-  const j = await get("job:" + id); if (!j) return;
-  let ok = 0, fail = 0;
-  for (const uid of j.ids) {
-    let r = await sendC(uid, j.c);
-    if (!r.ok && r.error_code === 429) { await sleep(((r.parameters && r.parameters.retry_after) || 2) * 1000); r = await sendC(uid, j.c); }
-    r && r.ok ? ok++ : fail++;
-    await sleep(60);
-  }
-  await del("job:" + id);
-  await send(j.by, "📣 Announcement finished. Delivered: " + ok + " • Failed or blocked: " + fail);
-}
-
-export async function cronTick() {
-  await loadCfg(); ACT = null;
-  const vq = await get("vouchq", []);
-  for (const n of vq) {
-    const o = await get("o:" + n);
-    if (!o || o.status !== "delivered" || !o.vouch || o.vouch.state === "posted") { await dropFrom("vouchq", n); continue; }
-    if (o.remind || o.vouch.state === "pending" || now() - o.done < 24 * 36e5) continue;
-    o.remind = true; await put("o:" + n, o);
-    await send(o.uid, M("vouch_remind", { order: n }, await getU(o.uid)), [[B("send_vouch", "vc:" + n)]]);
-    await notify("users", (id) => send(id, "⏰ No vouch yet from " + o.who + " for order #" + n + " (24h+). Warn them?", [[b("⚠️ Warn user", "wn:" + o.uid + ":" + n), b("Skip", "ws:" + n)]]));
-  }
-  for (const id of await get("tkopen", [])) {
-    const t = await get("tk:" + id);
-    if (!t || t.status !== "open") { await dropFrom("tkopen", id); continue; }
-    if (now() - t.last >= 36e5) await markSolved(t, "auto");
-  }
-}
-export async function setupBot(origin) {
-  await loadCfg();
-  const secret_token = process.env.WEBHOOK_SECRET || undefined;
-  const r = await T("setWebhook", { url: origin + "/api/tg", secret_token, allowed_updates: ["message", "callback_query"] });
-  await T("setMyCommands", { commands: BASE_CMDS.map(([command, description]) => ({ command, description })) });
-  for (const id of OWNERS()) await setCmds(id, [["owner", "Owner panel"], ["settings", "Settings"], ["pending", "Pending orders"], ["sales", "Sales"], ["announce", "Send an announcement"], ["warnings", "Users with warnings"], ["history", "Order history"], ["void", "Void an order"], ["users", "Users list"], ["tickets", "Open tickets"]]);
-  for (const id of Object.keys(CFG.admins)) await setCmds(id, [["admin", "Admin panel"]]);
-  return r;
-}
+  } catch (e) { console.error(e
