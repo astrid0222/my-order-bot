@@ -60,7 +60,8 @@ export const MSG = {
   funds_adjusted: ["pay", "Wallet deducted by you", "Your wallet was adjusted by {amount}. Balance: {balance}"],
 
   confirmed: ["orders", "Order confirmed", "✅ Order #{order} confirmed. Here are your items:"],
-  item_stock: ["orders", "Delivery: stock item", "📦 {product} (x{qty})\n\n{items}", { need: ["items"] }],
+  item_stock: ["orders", "Delivery: stock item", ".. ♡   🎀 order arrived !\n𝗼𝗿𝗱𝗲𝗿 ᎓ {product}\n📆 ᎓ {date}\n\n{items}\n\n\n    ⓘ  send proof of login \n          and vouch\n          within 24 hours only.\n    ⓘ  kindly vouch @sagesells\n    ⓘ  send monitoring form\n          for nf, disney and hbo only.\n\nⓘ navigation details click below\n· concerns @sagesells\n· rules, read here @sagerls\n· reports, here https://t.me/+bQ7kdS9t-dw2ODFl\n· browse here @sageslobby", { need: ["items"] }],
+  item_account: ["orders", "Delivery: one account", "   १ 𝗲𝗺𝗮𝗶𝗹: {email}\n   १ 𝗽𝗮𝘀𝘀: {pass}\n   १ 𝗽𝗿𝗼𝗳 𝗻 𝗽𝗶𝗻: {pin}", { need: ["email", "pass"] }],
   item_instant: ["orders", "Delivery: instant item title", "📦 {product}"],
   manual_wait: ["orders", "Delivery: manual, please wait", "⏳ Some items in this order are delivered by the seller. You'll get a message once they're ready."],
   manual_done: ["orders", "Manual items delivered", "✅ Your manual items for order #{order} have been delivered."],
